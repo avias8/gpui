@@ -58,6 +58,9 @@ pub trait EntityInputHandler: 'static + Sized {
         }
     }
 
+    /// See [`InputHandler::autofill_companion`] for details
+    fn autofill_companion(&mut self, _text: &str, _window: &mut Window, _cx: &mut Context<Self>) {}
+
     /// See [`InputHandler::replace_text_in_range`] for details
     fn replace_text_in_range(
         &mut self,
@@ -234,6 +237,11 @@ impl<V: EntityInputHandler> InputHandler for ElementInputHandler<V> {
     fn paste(&mut self, item: ClipboardItem, window: &mut Window, cx: &mut App) {
         self.view
             .update(cx, |view, cx| view.paste(item, window, cx));
+    }
+
+    fn autofill_companion(&mut self, text: &str, window: &mut Window, cx: &mut App) {
+        self.view
+            .update(cx, |view, cx| view.autofill_companion(text, window, cx));
     }
 
     fn bounds_for_range(

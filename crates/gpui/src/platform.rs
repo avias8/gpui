@@ -2346,6 +2346,12 @@ impl PlatformInputHandler {
             .ok();
     }
 
+    pub fn autofill_companion(&mut self, text: &str) {
+        self.cx
+            .update(|window, cx| self.handler.autofill_companion(text, window, cx))
+            .ok();
+    }
+
     pub fn bounds_for_range(&mut self, range_utf16: Range<usize>) -> Option<Bounds<Pixels>> {
         self.cx
             .update(|window, cx| self.handler.bounds_for_range(range_utf16, window, cx))
@@ -2611,6 +2617,13 @@ pub trait InputHandler: 'static {
         }
     }
 
+    /// Receive text the platform filled in for the field named by
+    /// [`TextInputConfiguration::autofill_companion`], such as the password of
+    /// a saved login picked while the user name field had focus.
+    ///
+    /// The default implementation ignores it.
+    fn autofill_companion(&mut self, _text: &str, _window: &mut Window, _cx: &mut App) {}
+
     /// Get the bounds of the given document range in window coordinates.
     /// Corresponds to [firstRect(forCharacterRange:actualRange:)](https://developer.apple.com/documentation/appkit/nstextinputclient/1438240-firstrect)
     ///
@@ -2760,6 +2773,14 @@ pub struct TextInputConfiguration {
     /// platform can offer matching assistance like password AutoFill and hide
     /// secure entry from the keyboard's learning.
     pub content_type: TextContentType,
+    /// What another field of the same form holds, such as the password that
+    /// goes with a user name field, so the platform can fill both from one
+    /// saved login while only this field has focus.
+    ///
+    /// Text the platform fills in for that field arrives through
+    /// [`InputHandler::autofill_companion`]; the handler passes it on to the
+    /// field it belongs to. The iOS backend applies this; the others don't yet.
+    pub autofill_companion: TextContentType,
 }
 
 /// Automatic capitalization applied by software keyboards.

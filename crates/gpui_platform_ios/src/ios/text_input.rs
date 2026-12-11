@@ -124,6 +124,9 @@ pub(super) struct TextInputIvars {
     selection_changed: Cell<bool>,
     content_changed: Cell<bool>,
     native_edit: Cell<bool>,
+    /// A hidden native field for [`TextInputConfiguration::autofill_companion`],
+    /// so AutoFill finds the second field of a login form.
+    companion: RefCell<Option<Retained<UITextField>>>,
 }
 
 define_class!(
@@ -153,6 +156,21 @@ define_class!(
                 self.ivars().keyboard_eligible.set(false);
             }
             resigned
+        }
+
+        /// Hands text that AutoFill put in the hidden companion field to the
+        /// focused field's handler. AutoFill fills it next to the focused field,
+        /// so this runs after each native edit.
+        #[unsafe(method(collectAutofillCompanion))]
+        fn collect_autofill_companion(&self) {
+            let text = self.ivars().companion.borrow().as_ref().and_then(|field| {
+                let text = field.text().filter(|text| text.length() > 0)?;
+                field.setText(None);
+                Some(text.to_string())
+            });
+            if let Some(text) = text {
+                self.with_handler(|handler| handler.autofill_companion(&text));
+            }
         }
 
         #[unsafe(method(reconcileTextInput))]
@@ -251,18 +269,8 @@ define_class!(
         }
         #[unsafe(method_id(textContentType))]
         fn text_content_type(&self) -> Option<Retained<NSString>> {
-            let content_type: Option<&NSString> = unsafe {
-                match self.ivars().configuration.borrow().content_type {
-                    TextContentType::Unspecified => None,
-                    TextContentType::Username => Some(UITextContentTypeUsername),
-                    TextContentType::Password => Some(UITextContentTypePassword),
-                    TextContentType::NewPassword => Some(UITextContentTypeNewPassword),
-                    TextContentType::OneTimeCode => Some(UITextContentTypeOneTimeCode),
-                    TextContentType::Email => Some(UITextContentTypeEmailAddress),
-                    TextContentType::Url => Some(UITextContentTypeURL),
-                }
-            };
-            content_type.map(|content_type| content_type.copy())
+            native_content_type(self.ivars().configuration.borrow().content_type)
+                .map(|content_type| content_type.copy())
         }
         #[unsafe(method(returnKeyType))]
         fn return_key_type(&self) -> UIReturnKeyType {
@@ -513,6 +521,7 @@ impl TextInputView {
             selection_changed: Cell::new(false),
             content_changed: Cell::new(false),
             native_edit: Cell::new(false),
+            companion: RefCell::new(None),
         });
         unsafe { msg_send![super(this), initWithFrame: frame] }
     }
@@ -567,6 +576,48 @@ impl TextInputView {
             }
         });
         self.ivars().native_edit.set(previous);
+        if self.ivars().companion.borrow().is_some() {
+            unsafe {
+                self.performSelector_withObject_afterDelay(
+                    sel!(collectAutofillCompanion),
+                    None,
+                    0.0,
+                );
+            }
+        }
+    }
+
+    fn update_companion(&self) {
+        let content_type = self.ivars().configuration.borrow().autofill_companion;
+        let mut companion = self.ivars().companion.borrow_mut();
+        let Some(native_type) = native_content_type(content_type) else {
+            if let Some(field) = companion.take() {
+                field.removeFromSuperview();
+            }
+            return;
+        };
+        let field = companion.get_or_insert_with(|| {
+            let field = UITextField::initWithFrame(UITextField::alloc(self.mtm()), self.frame());
+            field.setAlpha(0.01);
+            field.setUserInteractionEnabled(false);
+            field
+        });
+        field.setText(None);
+        // UITextField forwards its text input traits to an internal object instead of
+        // implementing the setters itself, which objc2's debug checks reject. Message that
+        // object directly; it is what a forwarded call would reach.
+        let traits: Option<&AnyObject> =
+            unsafe { msg_send![&**field, forwardingTargetForSelector: sel!(setTextContentType:)] };
+        let traits = traits.unwrap_or(field.as_ref());
+        unsafe {
+            let _: () = msg_send![traits, setTextContentType: native_type];
+            let _: () = msg_send![traits, setSecureTextEntry: content_type.is_secure()];
+        }
+        if field.superview().is_none()
+            && let Some(superview) = self.superview()
+        {
+            superview.addSubview(field);
+        }
     }
 
     fn document_range(&self) -> Option<Range<usize>> {
@@ -636,6 +687,7 @@ impl TextInputView {
             return;
         }
         *self.ivars().configuration.borrow_mut() = configuration.clone();
+        self.update_companion();
         self.ivars().configuration_changed.set(true);
         self.refresh_keyboard();
     }
@@ -662,6 +714,20 @@ impl TextInputView {
                 }
                 self.refresh_keyboard();
             }
+        }
+    }
+}
+
+fn native_content_type(content_type: TextContentType) -> Option<&'static NSString> {
+    unsafe {
+        match content_type {
+            TextContentType::Unspecified => None,
+            TextContentType::Username => Some(UITextContentTypeUsername),
+            TextContentType::Password => Some(UITextContentTypePassword),
+            TextContentType::NewPassword => Some(UITextContentTypeNewPassword),
+            TextContentType::OneTimeCode => Some(UITextContentTypeOneTimeCode),
+            TextContentType::Email => Some(UITextContentTypeEmailAddress),
+            TextContentType::Url => Some(UITextContentTypeURL),
         }
     }
 }
@@ -902,6 +968,7 @@ pub(super) mod tests {
             suggestions: true,
             input_action: TextInputAction::Search,
             content_type: TextContentType::Unspecified,
+            autofill_companion: TextContentType::Unspecified,
         });
         assert_eq!(view.autocorrectionType(), UITextAutocorrectionType::Yes);
         assert!(!view.isSecureTextEntry());
@@ -934,6 +1001,30 @@ pub(super) mod tests {
             content_type(&view).as_deref(),
             Some(unsafe { UITextContentTypeUsername })
         );
+        // A companion field gets a hidden native field AutoFill can fill, and goes away again.
+        view.set_configuration(&TextInputConfiguration {
+            content_type: TextContentType::Username,
+            autofill_companion: TextContentType::Password,
+            ..Default::default()
+        });
+        {
+            let companion = view.ivars().companion.borrow();
+            let companion = companion.as_ref().expect("companion field");
+            // Read through UITextField's traits object, as `update_companion` writes them.
+            let traits: &AnyObject = unsafe {
+                msg_send![&**companion, forwardingTargetForSelector: sel!(isSecureTextEntry)]
+            };
+            let secure: bool = unsafe { msg_send![traits, isSecureTextEntry] };
+            assert!(secure);
+            let content_type: Option<Retained<NSString>> =
+                unsafe { msg_send![traits, textContentType] };
+            assert_eq!(
+                content_type.as_deref(),
+                Some(unsafe { UITextContentTypePassword })
+            );
+        }
+        view.set_configuration(&TextInputConfiguration::default());
+        assert!(view.ivars().companion.borrow().is_none());
         view.set_keyboard_visible(false);
         view.reconcile_text_input(sel!(reconcileTextInput));
         assert!(!view.canBecomeFirstResponder());
