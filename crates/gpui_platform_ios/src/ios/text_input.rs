@@ -136,6 +136,11 @@ pub(super) struct TextInputIvars {
     /// Text AutoFill left in the companion field when focus moved on, with the kind of field it
     /// belongs in: put into the next focused field of that kind.
     companion_left: RefCell<Option<(TextContentType, String)>>,
+    /// The content type UIKit saw when this view last became first responder. AutoFill sets up
+    /// its idea of the field (user name or password) then, and `reloadInputViews` does not
+    /// change it: moving from a user name field to a password field without a new responder
+    /// session made AutoFill put the user name into the password field.
+    responder_content_type: Cell<TextContentType>,
 }
 
 /// How often the companion field is checked while it exists, in seconds.
@@ -201,8 +206,20 @@ define_class!(
                         .is_some_and(|selection| contains_range(&document, &selection.range))
                 }).unwrap_or(false);
             self.ivars().keyboard_eligible.set(eligible);
+            let content_type = self.ivars().configuration.borrow().content_type;
             if self.canBecomeFirstResponder() {
-                if !self.isFirstResponder() { self.becomeFirstResponder(); }
+                if self.isFirstResponder()
+                    && self.ivars().responder_content_type.get() != content_type
+                {
+                    // A new responder session, so AutoFill sees the field's new kind.
+                    let previous = self.ivars().reconciling_responder.replace(true);
+                    self.resignFirstResponder();
+                    self.ivars().reconciling_responder.set(previous);
+                }
+                if !self.isFirstResponder() {
+                    self.ivars().responder_content_type.set(content_type);
+                    self.becomeFirstResponder();
+                }
             } else if self.isFirstResponder() {
                 let previous = self.ivars().reconciling_responder.replace(true);
                 self.resignFirstResponder();
@@ -542,6 +559,7 @@ impl TextInputView {
             companion_kind: Cell::new(TextContentType::Unspecified),
             companion_polling: Cell::new(false),
             companion_left: RefCell::new(None),
+            responder_content_type: Cell::new(TextContentType::Unspecified),
         });
         unsafe { msg_send![super(this), initWithFrame: frame] }
     }
