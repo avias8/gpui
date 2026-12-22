@@ -125,7 +125,9 @@ pub(super) fn keystroke(key: &UIKey) -> Option<Keystroke> {
         UIKeyboardHIDUsage::KeyboardDownArrow => "down",
         UIKeyboardHIDUsage::KeyboardLeftArrow => "left",
         UIKeyboardHIDUsage::KeyboardRightArrow => "right",
-        UIKeyboardHIDUsage::KeyboardReturnOrEnter | UIKeyboardHIDUsage::KeypadEnter => "enter",
+        UIKeyboardHIDUsage::KeyboardReturnOrEnter
+        | UIKeyboardHIDUsage::KeypadEnter
+        | UIKeyboardHIDUsage::KeyboardReturn => "enter",
         UIKeyboardHIDUsage::KeyboardEscape => "escape",
         UIKeyboardHIDUsage::KeyboardDeleteOrBackspace => "backspace",
         UIKeyboardHIDUsage::KeyboardDeleteForward => "delete",
@@ -137,19 +139,29 @@ pub(super) fn keystroke(key: &UIKey) -> Option<Keystroke> {
         UIKeyboardHIDUsage::KeyboardPageDown => "pagedown",
         code if code.0 >= UIKeyboardHIDUsage::KeyboardLeftControl.0 => return None,
         _ => {
-            // Named keys such as F1 come as `UIKeyInputF1`, never as one character.
             let characters = key.charactersIgnoringModifiers().to_string();
-            let mut rest = characters.chars();
-            let character = rest.next().filter(|c| !c.is_control())?;
-            if rest.next().is_some() {
-                return None;
+            // A key made by software, as Full Keyboard Access and UI tests do, may
+            // carry only its character.
+            match characters.as_str() {
+                "\r" | "\n" | "\u{3}" => "enter",
+                "\u{8}" | "\u{7f}" => "backspace",
+                "\u{1b}" | "UIKeyInputEscape" => "escape",
+                "\t" => "tab",
+                _ => {
+                    // Named keys such as F1 come as `UIKeyInputF1`, never as one character.
+                    let mut rest = characters.chars();
+                    let character = rest.next().filter(|c| !c.is_control())?;
+                    if rest.next().is_some() {
+                        return None;
+                    }
+                    return Some(Keystroke {
+                        modifiers,
+                        key: character.to_lowercase().to_string(),
+                        key_char: (!modifiers.platform && !modifiers.control)
+                            .then(|| key.characters().to_string()),
+                    });
+                }
             }
-            return Some(Keystroke {
-                modifiers,
-                key: character.to_lowercase().to_string(),
-                key_char: (!modifiers.platform && !modifiers.control)
-                    .then(|| key.characters().to_string()),
-            });
         }
     };
     Some(Keystroke {
