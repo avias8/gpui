@@ -34,10 +34,11 @@ use objc2_foundation::{
 use objc2_quartz_core::CAMetalLayer;
 use objc2_ui_kit::{
     NSValueUIGeometryExtensions, UIKeyboardFrameEndUserInfoKey,
-    UIKeyboardWillChangeFrameNotification, UIKeyboardWillHideNotification, UIStatusBarStyle,
+    UIKeyboardWillChangeFrameNotification, UIKeyboardWillHideNotification,
+    UIKeyboardWillShowNotification, UIStatusBarStyle,
 };
 use objc2_ui_kit::{
-    UICornerConfiguration, UICornerRadius, UIEvent, UIGestureRecognizer,
+    UICoordinateSpace, UICornerConfiguration, UICornerRadius, UIEvent, UIGestureRecognizer,
     UIGestureRecognizerDelegate, UIPanGestureRecognizer, UIRectCorner, UIRectEdge, UIScreen,
     UIScreenEdgePanGestureRecognizer, UIScrollTypeMask, UITouch, UITraitCollection,
     UITraitEnvironment, UIUserInterfaceLayoutDirection, UIUserInterfaceStyle, UIView,
@@ -281,6 +282,9 @@ pub(crate) struct IosWindowState {
     keyboard_dismiss_touch: Cell<Option<KeyboardDismissTouch>>,
     /// Where the back gesture an element claimed started, while it runs.
     back_gesture_start: Cell<Option<Point<Pixels>>>,
+    /// The shown keyboard's frame in screen coordinates.
+    keyboard_frame: Cell<Option<CGRect>>,
+    /// How much of the view's bottom the keyboard covers.
     keyboard_height: Cell<f32>,
     /// Current mouse position (from touch)
     mouse_position: Cell<Point<Pixels>>,
@@ -441,6 +445,7 @@ impl IosWindow {
             insets_changed_callback: CallbackSlot::default(),
             keyboard_dismiss_touch: Cell::new(None),
             back_gesture_start: Cell::new(None),
+            keyboard_frame: Cell::new(None),
             keyboard_height: Cell::new(0.),
             mouse_position: Cell::new(Point::default()),
             modifiers: Cell::new(Modifiers::default()),
@@ -477,47 +482,47 @@ impl IosWindowState {
         unsafe {
             let notification_center = NSNotificationCenter::defaultCenter();
 
-            let window = Rc::downgrade(self);
-            let frame_change_block =
-                block2::RcBlock::new(move |notification: NonNull<NSNotification>| {
-                    let Some(user_info) = notification.as_ref().userInfo() else {
+            // UIKit also reports frame changes for a hidden keyboard, on rotation
+            // for example, so only a show makes the keyboard count as shown.
+            let frame_observers = [
+                (UIKeyboardWillShowNotification, true),
+                (UIKeyboardWillChangeFrameNotification, false),
+            ]
+            .map(|(name, shows)| {
+                let window = Rc::downgrade(self);
+                let block = block2::RcBlock::new(move |notification: NonNull<NSNotification>| {
+                    let Some(frame) = keyboard_end_frame(notification.as_ref()) else {
                         return;
                     };
-                    let Some(frame_value) = user_info.objectForKey(UIKeyboardFrameEndUserInfoKey)
-                    else {
-                        return;
-                    };
-                    let Some(frame_value) = frame_value.downcast_ref::<NSValue>() else {
-                        return;
-                    };
-                    let frame = frame_value.CGRectValue();
-                    if let Some(window) = window.upgrade() {
-                        window.set_keyboard_height(frame.size.height as f32);
+                    if let Some(window) = window.upgrade()
+                        && (shows || window.keyboard_frame.get().is_some())
+                    {
+                        window.set_keyboard_frame(Some(frame));
                     }
                 });
+                notification_center.addObserverForName_object_queue_usingBlock(
+                    Some(name),
+                    None,
+                    None,
+                    &block,
+                )
+            });
 
             let window = Rc::downgrade(self);
             let hide_block = block2::RcBlock::new(move |_notification: NonNull<NSNotification>| {
                 if let Some(window) = window.upgrade() {
-                    window.set_keyboard_height(0.);
+                    window.set_keyboard_frame(None);
                 }
             });
-
-            let frame_observer = notification_center.addObserverForName_object_queue_usingBlock(
-                Some(UIKeyboardWillChangeFrameNotification),
-                None,
-                None,
-                &frame_change_block,
-            );
             let hide_observer = notification_center.addObserverForName_object_queue_usingBlock(
                 Some(UIKeyboardWillHideNotification),
                 None,
                 None,
                 &hide_block,
             );
-            self.keyboard_observers
-                .borrow_mut()
-                .extend([frame_observer, hide_observer]);
+            let mut observers = self.keyboard_observers.borrow_mut();
+            observers.extend(frame_observers);
+            observers.push(hide_observer);
         }
     }
 
@@ -699,16 +704,29 @@ impl IosWindowState {
         self.appearance_changed_callback.with(|callback| callback());
     }
 
-    fn set_keyboard_height(&self, height: f32) {
-        let height = height.max(0.);
+    fn set_keyboard_frame(&self, frame: Option<CGRect>) {
+        self.keyboard_frame.set(frame);
+        if self.update_keyboard_height() {
+            self.notify_insets_changed();
+        }
+    }
+
+    /// Measures again how much of the view the keyboard covers, returning
+    /// whether that changed.
+    fn update_keyboard_height(&self) -> bool {
+        let height = self.keyboard_frame.get().map_or(0., |frame| {
+            let space = self.window.screen().coordinateSpace();
+            let frame = self.view.convertRect_fromCoordinateSpace(frame, &space);
+            keyboard_overlap(frame, self.view.bounds())
+        });
         if (self.keyboard_height.get() - height).abs() <= 0.5 {
-            return;
+            return false;
         }
         self.keyboard_height.set(height);
         if height <= 0. {
             self.keyboard_dismiss_touch.set(None);
         }
-        self.notify_insets_changed();
+        true
     }
 
     fn show_keyboard(&self) {
@@ -757,6 +775,7 @@ impl IosWindowState {
         let old_scale = self.scale_factor.get();
 
         let new_size = size(px(width), px(height));
+        self.update_keyboard_height();
         self.notify_insets_changed();
 
         if old_bounds.size == new_size && (old_scale - new_scale).abs() < 0.01 {
@@ -791,6 +810,31 @@ impl IosWindowState {
         self.resize_callback
             .with(|callback| callback(new_size, new_scale));
     }
+}
+
+/// Where a keyboard notification says the keyboard ends up, in screen coordinates.
+fn keyboard_end_frame(notification: &NSNotification) -> Option<CGRect> {
+    let user_info = notification.userInfo()?;
+    // SAFETY: UIKit's constant is an immutable string.
+    let frame = user_info.objectForKey(unsafe { UIKeyboardFrameEndUserInfoKey })?;
+    let frame = frame.downcast_ref::<NSValue>()?;
+    // SAFETY: UIKit stores a `CGRect` under this key.
+    Some(unsafe { frame.CGRectValue() })
+}
+
+/// How far up a docked keyboard covers a view, both in the view's coordinates.
+///
+/// A keyboard that lies outside the view, or floats above its bottom edge,
+/// covers nothing the layout should make room for.
+fn keyboard_overlap(keyboard: CGRect, view: CGRect) -> f32 {
+    let view_bottom = view.origin.y + view.size.height;
+    let keyboard_bottom = keyboard.origin.y + keyboard.size.height;
+    let beside = keyboard.origin.x >= view.origin.x + view.size.width
+        || keyboard.origin.x + keyboard.size.width <= view.origin.x;
+    if beside || keyboard_bottom < view_bottom - 0.5 {
+        return 0.;
+    }
+    (view_bottom - keyboard.origin.y).clamp(0., view.size.height) as f32
 }
 
 /// Whether UIKit can resolve corner configurations, which arrived in iOS 26.
@@ -1053,7 +1097,33 @@ impl PlatformWindow for IosWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::CallbackSlot;
+    use super::{CallbackSlot, keyboard_overlap};
+    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+
+    fn rect(x: f64, y: f64, width: f64, height: f64) -> CGRect {
+        CGRect::new(CGPoint::new(x, y), CGSize::new(width, height))
+    }
+
+    #[test]
+    fn docked_keyboard_covers_the_bottom_of_the_view() {
+        let view = rect(0., 0., 820., 1180.);
+        assert_eq!(keyboard_overlap(rect(0., 780., 820., 400.), view), 400.);
+        // A window that ends above the bottom of the screen is covered by less.
+        let window = rect(0., 0., 500., 900.);
+        assert_eq!(
+            keyboard_overlap(rect(-100., 780., 820., 400.), window),
+            120.
+        );
+    }
+
+    #[test]
+    fn hidden_floating_or_distant_keyboard_covers_nothing() {
+        let view = rect(0., 0., 820., 1180.);
+        assert_eq!(keyboard_overlap(rect(0., 1180., 820., 400.), view), 0.);
+        assert_eq!(keyboard_overlap(rect(200., 500., 320., 260.), view), 0.);
+        assert_eq!(keyboard_overlap(rect(820., 780., 820., 400.), view), 0.);
+        assert_eq!(keyboard_overlap(rect(0., 0., 0., 0.), view), 0.);
+    }
 
     #[test]
     fn callback_is_unavailable_during_dispatch_and_restored_afterward() {
