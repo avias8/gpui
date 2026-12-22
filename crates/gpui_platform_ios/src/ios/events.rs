@@ -3,14 +3,15 @@
 use std::time::Duration;
 
 use gpui::{
-    BackGestureEvent, BackGesturePhase, Instant, Modifiers, Pixels, Point, ScrollDelta,
+    BackGestureEvent, BackGesturePhase, Instant, Keystroke, Modifiers, Pixels, Point, ScrollDelta,
     ScrollEvent, ScrollSource, TouchId, TouchPhase, px,
 };
 use objc2_core_foundation::CGPoint;
 use objc2_foundation::NSProcessInfo;
 use objc2_ui_kit::{
-    UIGestureRecognizerState, UIKeyModifierFlags, UIPanGestureRecognizer, UIRectEdge,
-    UIScreenEdgePanGestureRecognizer, UITouch, UITouchPhase, UIView,
+    UIGestureRecognizerState, UIKey, UIKeyModifierFlags, UIKeyboardHIDUsage,
+    UIPanGestureRecognizer, UIRectEdge, UIScreenEdgePanGestureRecognizer, UITouch, UITouchPhase,
+    UIView,
 };
 
 /// A release faster than this, in points per second toward going back, commits
@@ -115,7 +116,51 @@ pub(super) fn scroll_event(
     })
 }
 
-fn modifiers(flags: UIKeyModifierFlags) -> Modifiers {
+/// Converts a hardware keyboard's key. Returns `None` for a modifier pressed by
+/// itself and for keys without a name in GPUI.
+pub(super) fn keystroke(key: &UIKey) -> Option<Keystroke> {
+    let modifiers = modifiers(key.modifierFlags());
+    let name = match key.keyCode() {
+        UIKeyboardHIDUsage::KeyboardUpArrow => "up",
+        UIKeyboardHIDUsage::KeyboardDownArrow => "down",
+        UIKeyboardHIDUsage::KeyboardLeftArrow => "left",
+        UIKeyboardHIDUsage::KeyboardRightArrow => "right",
+        UIKeyboardHIDUsage::KeyboardReturnOrEnter | UIKeyboardHIDUsage::KeypadEnter => "enter",
+        UIKeyboardHIDUsage::KeyboardEscape => "escape",
+        UIKeyboardHIDUsage::KeyboardDeleteOrBackspace => "backspace",
+        UIKeyboardHIDUsage::KeyboardDeleteForward => "delete",
+        UIKeyboardHIDUsage::KeyboardTab => "tab",
+        UIKeyboardHIDUsage::KeyboardSpacebar => "space",
+        UIKeyboardHIDUsage::KeyboardHome => "home",
+        UIKeyboardHIDUsage::KeyboardEnd => "end",
+        UIKeyboardHIDUsage::KeyboardPageUp => "pageup",
+        UIKeyboardHIDUsage::KeyboardPageDown => "pagedown",
+        code if code.0 >= UIKeyboardHIDUsage::KeyboardLeftControl.0 => return None,
+        _ => {
+            // Named keys such as F1 come as `UIKeyInputF1`, never as one character.
+            let characters = key.charactersIgnoringModifiers().to_string();
+            let mut rest = characters.chars();
+            let character = rest.next().filter(|c| !c.is_control())?;
+            if rest.next().is_some() {
+                return None;
+            }
+            return Some(Keystroke {
+                modifiers,
+                key: character.to_lowercase().to_string(),
+                key_char: (!modifiers.platform && !modifiers.control)
+                    .then(|| key.characters().to_string()),
+            });
+        }
+    };
+    Some(Keystroke {
+        modifiers,
+        key: name.to_owned(),
+        key_char: (name == "space" && !modifiers.platform && !modifiers.control)
+            .then(|| " ".to_owned()),
+    })
+}
+
+pub(super) fn modifiers(flags: UIKeyModifierFlags) -> Modifiers {
     Modifiers {
         control: flags.contains(UIKeyModifierFlags::Control),
         alt: flags.contains(UIKeyModifierFlags::Alternate),

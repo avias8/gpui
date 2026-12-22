@@ -171,6 +171,8 @@ define_class!(
                 // without changing GPUI focus. A repaint must not reclaim it.
                 self.ivars().keyboard_desired.set(false);
                 self.ivars().keyboard_eligible.set(false);
+                // Lets the window take a hardware keyboard's keys again.
+                self.refresh_keyboard();
             }
             resigned
         }
@@ -224,6 +226,9 @@ define_class!(
                 let previous = self.ivars().reconciling_responder.replace(true);
                 self.resignFirstResponder();
                 self.ivars().reconciling_responder.set(previous);
+            }
+            if !self.isFirstResponder() {
+                self.ivars().window.with_window(IosWindowState::take_hardware_keys);
             }
             if self.ivars().configuration_changed.replace(false) && self.isFirstResponder() {
                 self.reloadInputViews();

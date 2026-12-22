@@ -14,11 +14,12 @@ use super::text_input::TextInputView;
 use super::{CallbackSlot, IosDisplay, platform::IosPlatformState};
 use gpui::{
     AnyWindowHandle, BackGestureEvent, BackGesturePhase, Bounds, Capslock, Corners, DevicePixels,
-    DispatchEventResult, DisplayId, Edges, GpuSpecs, Modifiers, Pixels, PlatformAtlas,
-    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
-    PromptLevel, RequestFrameOptions, Scene, Size, TextInputConfiguration, TextInputStateChange,
-    TouchEvent, TouchId, TouchPhase, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControlArea, WindowInsets, WindowParams, WindowVisibility, px, size,
+    DispatchEventResult, DisplayId, Edges, GpuSpecs, KeyDownEvent, KeyUpEvent, Modifiers,
+    MouseExitEvent, MouseMoveEvent, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
+    PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions,
+    Scene, Size, TextInputConfiguration, TextInputStateChange, TouchEvent, TouchId, TouchPhase,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowInsets,
+    WindowParams, WindowVisibility, px, size,
 };
 use gpui_platform_apple::main_thread_marker;
 use gpui_renderer_metal::{Context as MetalContext, MetalRenderer};
@@ -39,7 +40,8 @@ use objc2_ui_kit::{
 };
 use objc2_ui_kit::{
     UICoordinateSpace, UICornerConfiguration, UICornerRadius, UIEvent, UIGestureRecognizer,
-    UIGestureRecognizerDelegate, UIPanGestureRecognizer, UIRectCorner, UIRectEdge, UIScreen,
+    UIGestureRecognizerDelegate, UIGestureRecognizerState, UIHoverGestureRecognizer,
+    UIPanGestureRecognizer, UIPress, UIPressesEvent, UIRectCorner, UIRectEdge, UIScreen,
     UIScreenEdgePanGestureRecognizer, UIScrollTypeMask, UITouch, UITraitCollection,
     UITraitEnvironment, UIUserInterfaceLayoutDirection, UIUserInterfaceStyle, UIView,
     UIViewAutoresizing, UIViewController, UIViewLayoutRegion, UIViewLayoutRegionAdaptivityAxis,
@@ -219,6 +221,40 @@ define_class!(
             self.handle_touches(touches, event);
         }
 
+        // The window takes a hardware keyboard's keys while no text is edited.
+        // UIKit shows no software keyboard for it, as it takes no text.
+        #[unsafe(method(canBecomeFirstResponder))]
+        fn can_become_first_responder(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(pressesBegan:withEvent:))]
+        fn presses_began(&self, presses: &NSSet<UIPress>, event: Option<&UIPressesEvent>) {
+            if !self.handle_presses(presses, true) {
+                unsafe { msg_send![super(self), pressesBegan: presses, withEvent: event] }
+            }
+        }
+
+        #[unsafe(method(pressesEnded:withEvent:))]
+        fn presses_ended(&self, presses: &NSSet<UIPress>, event: Option<&UIPressesEvent>) {
+            if !self.handle_presses(presses, false) {
+                unsafe { msg_send![super(self), pressesEnded: presses, withEvent: event] }
+            }
+        }
+
+        #[unsafe(method(pressesCancelled:withEvent:))]
+        fn presses_cancelled(&self, presses: &NSSet<UIPress>, event: Option<&UIPressesEvent>) {
+            if !self.handle_presses(presses, false) {
+                unsafe { msg_send![super(self), pressesCancelled: presses, withEvent: event] }
+            }
+        }
+
+        #[unsafe(method(handleHover:))]
+        fn handle_hover(&self, recognizer: &UIHoverGestureRecognizer) {
+            self.ivars()
+                .with_window(|window| window.handle_hover(recognizer));
+        }
+
         #[unsafe(method(handleScroll:))]
         fn handle_scroll(&self, recognizer: &UIPanGestureRecognizer) {
             self.ivars()
@@ -247,6 +283,22 @@ impl MetalView {
     fn new(frame: CGRect, main_thread: MainThreadMarker) -> Retained<Self> {
         let this = Self::alloc(main_thread).set_ivars(WindowReference::default());
         unsafe { msg_send![super(this), initWithFrame: frame] }
+    }
+
+    /// Whether GPUI took all of these keys. UIKit gets the others, and every
+    /// key while the text input view edits: they arrive here only after it.
+    fn handle_presses(&self, presses: &NSSet<UIPress>, down: bool) -> bool {
+        if !self.isFirstResponder() {
+            return false;
+        }
+        let mut taken = true;
+        for press in presses {
+            taken &= self
+                .ivars()
+                .with_window(|window| window.handle_press(&press, down))
+                .unwrap_or(false);
+        }
+        taken
     }
 
     fn handle_touches(&self, touches: &NSSet<UITouch>, event: Option<&UIEvent>) {
@@ -426,6 +478,18 @@ impl IosWindow {
         scroll_recognizer.setCancelsTouchesInView(false);
         view.addGestureRecognizer(&scroll_recognizer);
 
+        // A trackpad's or mouse's pointer, and a hovering Apple Pencil.
+        let hover_target: &AnyObject = &view;
+        // SAFETY: `MetalView` implements `handleHover:` and owns the recognizer.
+        let hover_recognizer = unsafe {
+            UIHoverGestureRecognizer::initWithTarget_action(
+                UIHoverGestureRecognizer::alloc(main_thread),
+                Some(hover_target),
+                Some(sel!(handleHover:)),
+            )
+        };
+        view.addGestureRecognizer(&hover_recognizer);
+
         // The leading-edge swipe is iOS's back gesture. The delegate lets it
         // begin only when an element claims it; it then cancels the touches it
         // took over, so GPUI's own recognizer abandons any pan it had started.
@@ -521,6 +585,7 @@ impl IosWindow {
         *self.view_controller.ivars().0.borrow_mut() = window.clone();
         *self.view.ivars().0.borrow_mut() = window.clone();
         self.text_input_view.set_window(window);
+        self.text_input_view.refresh_keyboard();
 
         self.state.register_keyboard_observers();
     }
@@ -604,6 +669,67 @@ impl IosWindowState {
         self.handle_keyboard_dismiss_touch(&event);
         self.input_callback
             .with(|callback| callback(PlatformInput::Touch(event)));
+    }
+
+    /// Delivers a hardware key, returning whether GPUI handled it.
+    fn handle_press(&self, press: &UIPress, down: bool) -> bool {
+        let Some(key) = press.key(self.view.mtm()) else {
+            return false;
+        };
+        self.modifiers.set(modifiers(key.modifierFlags()));
+        let Some(keystroke) = keystroke(&key) else {
+            return false;
+        };
+        let event = if down {
+            PlatformInput::KeyDown(KeyDownEvent {
+                keystroke,
+                // UIKit reports no repeats.
+                is_held: false,
+                prefer_character_input: false,
+            })
+        } else {
+            PlatformInput::KeyUp(KeyUpEvent { keystroke })
+        };
+        self.input_callback
+            .with(|callback| callback(event))
+            .is_some_and(|result| !result.propagate)
+    }
+
+    /// Makes the view first responder, so that a hardware keyboard's keys reach
+    /// it, unless something else shown over it may want them.
+    pub(super) fn take_hardware_keys(&self) {
+        if self.window.isKeyWindow()
+            && !self.view.isFirstResponder()
+            && self.view_controller.presentedViewController().is_none()
+        {
+            self.view.becomeFirstResponder();
+        }
+    }
+
+    /// Delivers a pointer's move over the window without a press.
+    fn handle_hover(&self, recognizer: &UIHoverGestureRecognizer) {
+        let location = recognizer.locationInView(Some(&self.view));
+        let position = Point::new(px(location.x as f32), px(location.y as f32));
+        let modifiers = modifiers(recognizer.modifierFlags());
+        let event = match recognizer.state() {
+            UIGestureRecognizerState::Began | UIGestureRecognizerState::Changed => {
+                self.mouse_position.set(position);
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position,
+                    pressed_button: None,
+                    modifiers,
+                })
+            }
+            UIGestureRecognizerState::Ended | UIGestureRecognizerState::Cancelled => {
+                PlatformInput::MouseExited(MouseExitEvent {
+                    position,
+                    pressed_button: None,
+                    modifiers,
+                })
+            }
+            _ => return,
+        };
+        self.input_callback.with(|callback| callback(event));
     }
 
     /// Delivers one step of a trackpad or mouse-wheel scroll gesture.
@@ -818,6 +944,9 @@ impl IosWindowState {
     /// Notify the window when its UIKit scene becomes active or inactive.
     pub(super) fn notify_active_status_change(&self, is_active: bool) {
         log::info!("GPUI iOS: Window active status changed to: {}", is_active);
+        if is_active {
+            self.text_input_view.refresh_keyboard();
+        }
 
         self.active_status_callback
             .with(|callback| callback(is_active));
