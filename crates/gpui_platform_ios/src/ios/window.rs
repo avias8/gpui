@@ -68,6 +68,11 @@ struct KeyboardDismissTouch {
 /// Accessed from the main thread only.
 static STATUS_BAR_STYLE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
+/// Whether the app asked for the whole screen, without the status bar and home indicator.
+/// Accessed from the main thread only.
+static SYSTEM_BARS_HIDDEN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 #[derive(Default)]
 pub(super) struct WindowReference(pub(super) RefCell<Weak<IosWindowState>>);
 
@@ -96,6 +101,16 @@ define_class!(
             } else {
                 UIStatusBarStyle::DarkContent
             }
+        }
+
+        #[unsafe(method(prefersStatusBarHidden))]
+        fn prefers_status_bar_hidden(&self) -> bool {
+            SYSTEM_BARS_HIDDEN.load(std::sync::atomic::Ordering::Relaxed)
+        }
+
+        #[unsafe(method(prefersHomeIndicatorAutoHidden))]
+        fn prefers_home_indicator_auto_hidden(&self) -> bool {
+            SYSTEM_BARS_HIDDEN.load(std::sync::atomic::Ordering::Relaxed)
         }
 
         #[unsafe(method(viewDidLayoutSubviews))]
@@ -133,6 +148,23 @@ pub fn set_status_bar_style(style: crate::StatusBarContentStyle) {
     if let Some(platform) = super::application::current_platform() {
         platform.application.with_windows(|window| {
             window.view_controller.setNeedsStatusBarAppearanceUpdate();
+        });
+    }
+}
+
+/// Hide or show the iOS status bar, and let the home indicator fade while it is hidden.
+///
+/// For content that takes the whole screen. The safe area changes with the status bar.
+pub fn set_system_bars_hidden(hidden: bool) {
+    if SYSTEM_BARS_HIDDEN.swap(hidden, std::sync::atomic::Ordering::Relaxed) == hidden {
+        return;
+    }
+    if let Some(platform) = super::application::current_platform() {
+        platform.application.with_windows(|window| {
+            window.view_controller.setNeedsStatusBarAppearanceUpdate();
+            window
+                .view_controller
+                .setNeedsUpdateOfHomeIndicatorAutoHidden();
         });
     }
 }
