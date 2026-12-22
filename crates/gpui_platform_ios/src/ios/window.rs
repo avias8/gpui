@@ -42,7 +42,8 @@ use objc2_ui_kit::{
     UIGestureRecognizerDelegate, UIPanGestureRecognizer, UIRectCorner, UIRectEdge, UIScreen,
     UIScreenEdgePanGestureRecognizer, UIScrollTypeMask, UITouch, UITraitCollection,
     UITraitEnvironment, UIUserInterfaceLayoutDirection, UIUserInterfaceStyle, UIView,
-    UIViewAutoresizing, UIViewController, UIWindow, UIWindowScene,
+    UIViewAutoresizing, UIViewController, UIViewLayoutRegion, UIViewLayoutRegionAdaptivityAxis,
+    UIWindow, UIWindowScene,
 };
 use parking_lot::Mutex;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, UiKitDisplayHandle, UiKitWindowHandle};
@@ -222,6 +223,22 @@ impl MetalView {
                 .with_window(|window| window.handle_touch(&touch, event));
         }
     }
+}
+
+/// The width, from the window's left edge, that iPadOS's window controls take
+/// from a bar at the top of the window.
+///
+/// This is zero when the window fills the screen, where the controls are hidden,
+/// and before iOS 26. UIKit lays the window out again when it changes, which
+/// GPUI reports as an inset change.
+pub fn window_controls_inset() -> Pixels {
+    let inset = Cell::new(px(0.));
+    if let Some(platform) = super::application::current_platform() {
+        platform.application.with_windows(|window| {
+            inset.set(inset.get().max(window.window_controls_inset()));
+        });
+    }
+    inset.get()
 }
 
 pub(crate) struct IosWindow {
@@ -669,6 +686,22 @@ impl IosWindowState {
             insets.left as f32,
             insets.right as f32,
         )
+    }
+
+    fn window_controls_inset(&self) -> Pixels {
+        let view = &self.view;
+        let window = self.window.bounds().size;
+        let screen = self.window.screen().bounds().size;
+        let fills_screen =
+            window.width >= screen.width - 0.5 && window.height >= screen.height - 0.5;
+        if fills_screen || !view.respondsToSelector(sel!(edgeInsetsForLayoutRegion:)) {
+            return px(0.);
+        }
+        let region = UIViewLayoutRegion::safeAreaLayoutRegionWithCornerAdaptation(
+            UIViewLayoutRegionAdaptivityAxis::Horizontal,
+        );
+        let left = view.edgeInsetsForLayoutRegion(&region).left - view.safeAreaInsets().left;
+        px(left.max(0.) as f32)
     }
 
     fn current_insets(&self) -> WindowInsets {

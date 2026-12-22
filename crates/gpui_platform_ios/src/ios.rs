@@ -49,7 +49,7 @@ impl<T> CallbackSlot<T> {
 
 pub(crate) use display::*;
 pub use platform::*;
-pub use window::set_status_bar_style;
+pub use window::{set_status_bar_style, window_controls_inset};
 pub(crate) use window::*;
 
 /// Returns the native platform implementation for iOS.
