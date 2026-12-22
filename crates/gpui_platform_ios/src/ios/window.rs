@@ -36,7 +36,7 @@ use objc2_quartz_core::CAMetalLayer;
 use objc2_ui_kit::{
     NSValueUIGeometryExtensions, UIKeyboardFrameEndUserInfoKey,
     UIKeyboardWillChangeFrameNotification, UIKeyboardWillHideNotification,
-    UIKeyboardWillShowNotification, UIStatusBarStyle,
+    UIKeyboardWillShowNotification, UIStatusBarStyle, UIWindowDidBecomeKeyNotification,
 };
 use objc2_ui_kit::{
     UICoordinateSpace, UICornerConfiguration, UICornerRadius, UIEvent, UIGestureRecognizer,
@@ -244,7 +244,9 @@ define_class!(
 
         #[unsafe(method(pressesCancelled:withEvent:))]
         fn presses_cancelled(&self, presses: &NSSet<UIPress>, event: Option<&UIPressesEvent>) {
-            if !self.handle_presses(presses, false) {
+            // UIKit cancels a held key as the view stops being first responder,
+            // and GPUI must still see it released.
+            if !self.deliver_presses(presses, false) {
                 unsafe { msg_send![super(self), pressesCancelled: presses, withEvent: event] }
             }
         }
@@ -288,9 +290,10 @@ impl MetalView {
     /// Whether GPUI took all of these keys. UIKit gets the others, and every
     /// key while the text input view edits: they arrive here only after it.
     fn handle_presses(&self, presses: &NSSet<UIPress>, down: bool) -> bool {
-        if !self.isFirstResponder() {
-            return false;
-        }
+        self.isFirstResponder() && self.deliver_presses(presses, down)
+    }
+
+    fn deliver_presses(&self, presses: &NSSet<UIPress>, down: bool) -> bool {
         let mut taken = true;
         for press in presses {
             taken &= self
@@ -640,7 +643,22 @@ impl IosWindowState {
                 None,
                 &hide_block,
             );
+            // A window can become key after its scene became active, too late for
+            // the keys to be taken then.
+            let window = Rc::downgrade(self);
+            let key_block = block2::RcBlock::new(move |_notification: NonNull<NSNotification>| {
+                if let Some(window) = window.upgrade() {
+                    window.text_input_view.refresh_keyboard();
+                }
+            });
+            let key_observer = notification_center.addObserverForName_object_queue_usingBlock(
+                Some(UIWindowDidBecomeKeyNotification),
+                Some(&self.window),
+                None,
+                &key_block,
+            );
             let mut observers = self.keyboard_observers.borrow_mut();
+            observers.push(key_observer);
             observers.extend(frame_observers);
             observers.push(hide_observer);
         }
@@ -945,7 +963,16 @@ impl IosWindowState {
     pub(super) fn notify_active_status_change(&self, is_active: bool) {
         log::info!("GPUI iOS: Window active status changed to: {}", is_active);
         if is_active {
+            if !self.window.isKeyWindow()
+                && self.view_controller.presentedViewController().is_none()
+            {
+                self.window.makeKeyWindow();
+            }
             self.text_input_view.refresh_keyboard();
+        } else if self.view.isFirstResponder() {
+            // UIKit does not always send a returning app's keys to the view that
+            // was first responder as it left, so it becomes that again on return.
+            self.view.resignFirstResponder();
         }
 
         self.active_status_callback
