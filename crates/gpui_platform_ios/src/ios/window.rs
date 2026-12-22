@@ -302,19 +302,19 @@ impl IosWindow {
     ) -> anyhow::Result<Self> {
         // Create the window on the main screen
         let screen = IosDisplay::main();
-        let screen_bounds = screen.bounds();
         let scale_factor = screen.scale();
 
         let main_thread = main_thread_marker().expect("UIKit requires the main thread");
         // Create UIWindow
         let window_scene = platform.application.window_scene();
         let window_scene = window_scene.as_deref();
-        let (window, screen_bounds_cg, scale) = if let Some(scene) = window_scene {
-            let screen = scene.screen();
-            let bounds = screen.bounds();
+        let (window, window_bounds, scale) = if let Some(scene) = window_scene {
+            // UIKit gives the window its scene's size, which is smaller than the
+            // screen in Split View or a resizable iPad window. UIKit resizes the
+            // window with its scene only while the two match.
             let window = UIWindow::initWithWindowScene(UIWindow::alloc(main_thread), scene);
-            window.setFrame(bounds);
-            (window, bounds, screen.scale())
+            let bounds = window.bounds();
+            (window, bounds, scene.screen().scale())
         } else {
             let screen = UIScreen::mainScreen(main_thread);
             let bounds = screen.bounds();
@@ -322,7 +322,7 @@ impl IosWindow {
             (window, bounds, screen.scale())
         };
 
-        let metal_frame = CGRect::new(CGPoint::ZERO, screen_bounds_cg.size);
+        let metal_frame = CGRect::new(CGPoint::ZERO, window_bounds.size);
         let view = MetalView::new(metal_frame, main_thread);
 
         let layer = view.layer();
@@ -334,8 +334,8 @@ impl IosWindow {
                 .ok_or_else(|| anyhow::anyhow!("UIKit view must have a CAMetalLayer"))?,
             false,
         )?;
-        let pixel_w = (screen_bounds_cg.size.width * scale) as i32;
-        let pixel_h = (screen_bounds_cg.size.height * scale) as i32;
+        let pixel_w = (window_bounds.size.width * scale) as i32;
+        let pixel_h = (window_bounds.size.height * scale) as i32;
         renderer.update_drawable_size(size(DevicePixels(pixel_w), DevicePixels(pixel_h)));
 
         // Auto-resize the Metal view when the parent view changes size
@@ -426,7 +426,13 @@ impl IosWindow {
             view_controller,
             view,
             text_input_view,
-            bounds: Cell::new(screen_bounds),
+            bounds: Cell::new(Bounds {
+                origin: Default::default(),
+                size: size(
+                    px(window_bounds.size.width as f32),
+                    px(window_bounds.size.height as f32),
+                ),
+            }),
             scale_factor: Cell::new(scale_factor),
             input_handler: CallbackSlot::default(),
             request_frame_callback: CallbackSlot::default(),
