@@ -692,10 +692,16 @@ impl IosWindowState {
     /// Delivers a hardware key, returning whether GPUI handled it.
     fn handle_press(&self, press: &UIPress, down: bool) -> bool {
         let Some(key) = press.key(self.view.mtm()) else {
+            log::debug!("press of type {:?} without a key", press.r#type());
             return false;
         };
         self.modifiers.set(modifiers(key.modifierFlags()));
         let Some(keystroke) = keystroke(&key) else {
+            log::debug!(
+                "no name for key {:#x} with characters {:?}",
+                key.keyCode().0,
+                key.charactersIgnoringModifiers().to_string()
+            );
             return false;
         };
         let event = if down {
